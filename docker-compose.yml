@@ -23,6 +23,7 @@ services:
       - OLLAMA_URL=http://ollama:11434
     depends_on:
       - ollama
+      - rl-agent
     restart: unless-stopped
     #volumes: #note that mount the volume overwrite the virtual environment.
     #  - ./02_backend:/app
@@ -45,6 +46,21 @@ services:
       - ./01_frontend:/app
       - /app/node_modules
     command: npm start
+
+  # RL Agent
+  rl-agent:
+    build:
+      context: ./04_rl-agent
+      dockerfile: Dockerfile
+    container_name: aisc-rl-agent
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./04_rl-agent:/app
+    command: python app.py
+    restart: unless-stopped
+       
+    
 
 volumes:
   ollama_data:

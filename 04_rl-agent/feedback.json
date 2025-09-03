@@ -1,0 +1,27 @@
+[
+  {
+    "prompt": "miau",
+    "response": "It seems like you might be using a different type of communication than usual. \"Miau\" is not a typical way to communicate, and I'm not sure what you meant by it. Could you please provide more context or clarify what you would like to say? I'll do my best to assist you.",
+    "reward": -1
+  },
+  {
+    "prompt": "was ist die Hauptstadt von Spanien?",
+    "response": "Die Hauptstadt Spaniens ist Madrid.",
+    "reward": 1
+  },
+  {
+    "prompt": "what day is today?",
+    "response": "I'm a large language model, I don't have real-time access to the current date and time. However, I can tell you that I was trained on a dataset up to 2021, so I can provide information about past dates. If you want to know what day it is today, I can try to help you find out!",
+    "reward": -1
+  },
+  {
+    "prompt": "who was the president of the USA in 2020?",
+    "response": "The President of the United States in 2020 was Joe Biden. He took office on January 20, 2021, after winning the presidential election held in November 2020.",
+    "reward": 1
+  },
+  {
+    "prompt": "How many rivers has Berlin?",
+    "response": "Berlin, the capital city of Germany, has a total of six major rivers:\n\n1. Spree River (Spree)\n2. River Havel\n3. River Dahme\n4. River Fulda\n5. River Elbe\n6. River Chemnitzer Elster (Chemnitzer Elster)",
+    "reward": 1
+  }
+]

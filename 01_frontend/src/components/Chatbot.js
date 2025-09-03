@@ -115,6 +115,12 @@ const Chatbot = () => {
             </div>
             <div className="message-content">
               {message.content}
+              {message.role === 'assistant' && (
+                <FeedbackButtons
+                  userMessage={messages[index - 1]?.content || ""}
+                  botResponse={message.content}
+                />
+              )}
             </div>
           </div>
         ))}
@@ -153,5 +159,28 @@ const Chatbot = () => {
     </div>
   );
 };
+
+const FeedbackButtons = ({ userMessage, botResponse }) => {
+  const sendFeedback = async (reward) => {
+    try {
+      await axios.post(`${process.env.REACT_APP_BACKEND_URL || 'http://localhost:8000'}/feedback`, {
+        prompt: userMessage,
+        response: botResponse,
+        reward: reward
+      });
+      console.log("Feedback gesendet:", { userMessage, botResponse, reward });
+    } catch (err) {
+      console.error("Fehler beim Senden des Feedbacks:", err);
+    }
+  };
+
+  return (
+    <div style={{ marginTop: '5px' }}>
+      <button onClick={() => sendFeedback(1)} style={{ marginRight: '5px' }}>👍</button>
+      <button onClick={() => sendFeedback(-1)}>👎</button>
+    </div>
+  );
+};
+
 
 export default Chatbot;
