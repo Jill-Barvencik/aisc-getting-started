@@ -1,5 +1,4 @@
 services:
-  # Ollama service for AI model hosting
   ollama:
     image: ollama/ollama:latest
     container_name: aisc-ollama
@@ -9,9 +8,26 @@ services:
       - ollama_data:/root/.ollama
     environment:
       - OLLAMA_HOST=0.0.0.0
+      - OLLAMA_CONTEXT_LENGTH=4096
     restart: unless-stopped
 
-  # Backend API service
+  rl-agent:
+    build:
+      context: ./04_rl-agent
+      dockerfile: Dockerfile
+    container_name: aisc-rl-agent
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./04_rl-agent:/app
+    environment:
+      - FEEDBACK_FILE=/app/feedback.json
+      - POLICY_WEIGHTS=/app/policy_value.pt
+      - TRAIN_THRESHOLD=10
+      - MIN_TRAIN_INTERVAL_SEC=60
+    command: python -m uvicorn train_rl:app --host 0.0.0.0 --port 8001 --reload
+    restart: unless-stopped
+
   backend:
     build:
       context: ./02_backend
@@ -21,15 +37,20 @@ services:
       - "8000:8000"
     environment:
       - OLLAMA_URL=http://ollama:11434
+      - DEFAULT_MODEL=llama3.2:1b
+      - NUM_PREDICT=112
+      - MAX_TOKENS_CAP=112
+      - RL_AGENT_URL=http://rl-agent:8001
+      - POLICY_WEIGHTS=/shared/policy_value.pt
     depends_on:
       - ollama
       - rl-agent
     restart: unless-stopped
-    #volumes: #note that mount the volume overwrite the virtual environment.
-    #  - ./02_backend:/app
-    command: .venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - ./02_backend:/app
+      - ./04_rl-agent:/shared
+    command: python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
-  # Frontend service
   frontend:
     build:
       context: ./01_frontend
@@ -46,21 +67,6 @@ services:
       - ./01_frontend:/app
       - /app/node_modules
     command: npm start
-
-  # RL Agent
-  rl-agent:
-    build:
-      context: ./04_rl-agent
-      dockerfile: Dockerfile
-    container_name: aisc-rl-agent
-    ports:
-      - "8001:8001"
-    volumes:
-      - ./04_rl-agent:/app
-    command: python app.py
-    restart: unless-stopped
-       
-    
 
 volumes:
   ollama_data:
