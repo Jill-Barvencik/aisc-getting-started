@@ -1,43 +1,98 @@
+# 04_rl-agent/app.py
 from fastapi import FastAPI
 from pydantic import BaseModel
-from reward_model import RewardModel
+from typing import List, Dict, Any
+from pathlib import Path
+import os, json, threading, time
+from train_rl import run_training
 
-app = FastAPI()
-reward_model = RewardModel()
+app = FastAPI(title="RL Agent", version="1.1.0")
 
-class Feedback(BaseModel):
+FEEDBACK_FILE = os.getenv("FEEDBACK_FILE", "/app/feedback.json")
+POLICY_WEIGHTS = os.getenv("POLICY_WEIGHTS", "/app/policy_value.pt")
+TRAIN_THRESHOLD = int(os.getenv("TRAIN_THRESHOLD", "10"))
+MIN_TRAIN_INTERVAL_SEC = int(os.getenv("MIN_TRAIN_INTERVAL_SEC", "60"))
+
+_feedback_since_last = 0
+_is_training = False
+_last_train_ts = 0.0
+_lock = threading.Lock()
+
+class FeedbackBatch(BaseModel):
     prompt: str
-    response: str
-    reward: int
+    responses: List[Dict[str, Any]]
+    selected_index: int
+
+def _ensure_file():
+    Path(FEEDBACK_FILE).parent.mkdir(parents=True, exist_ok=True)
+    if not Path(FEEDBACK_FILE).exists():
+        Path(FEEDBACK_FILE).write_text("[]", encoding="utf-8")
+
+def _append_feedback(entries: List[Dict[str, Any]]) -> int:
+    _ensure_file()
+    try:
+        data = json.loads(Path(FEEDBACK_FILE).read_text(encoding="utf-8"))
+        if not isinstance(data, list):
+            data = []
+    except Exception:
+        data = []
+    data.extend(entries)
+    Path(FEEDBACK_FILE).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return len(data)
+
+def _train_async():
+    global _is_training, _last_train_ts, _feedback_since_last
+    try:
+        res = run_training(FEEDBACK_FILE, POLICY_WEIGHTS, epochs=1)
+        _last_train_ts = time.time()
+        _feedback_since_last = 0
+        print(f"[rl-train] {res}")
+    finally:
+        with _lock:
+            _is_training = False
+
+def _maybe_trigger_training():
+    global _feedback_since_last, _is_training
+    if _feedback_since_last < TRAIN_THRESHOLD:
+        return
+    now = time.time()
+    with _lock:
+        if _is_training or (now - _last_train_ts) < MIN_TRAIN_INTERVAL_SEC:
+            return
+        _is_training = True
+        threading.Thread(target=_train_async, daemon=True).start()
 
 @app.get("/health")
-async def health():
-    return {"status": "ok", "service": "rl-agent"}
-
-# Feedback Endpoint
-@app.post("/feedback")
-async def receive_feedback(fb: Feedback):
-    """
-    Empfängt Feedback vom Backend und speichert es persistent.
-    """
-    entry = fb.dict()
-    reward_model.add_feedback(entry)
-    print(f"Received feedback: {entry}")
-    return {"status": "ok"}
-
-# Endpoint for accumulated feedback
-@app.get("/policy-log")
-async def get_policy_log():
-    return {"feedbacks": reward_model.feedbacks}
-
-# Endpoint for reward stats
-@app.get("/reward-stats")
-async def reward_stats():
+def health():
     return {
-        "average_reward": reward_model.average_reward(),
-        "reward_per_prompt": reward_model.reward_per_prompt()
+        "status": "ok",
+        "feedback_file": FEEDBACK_FILE,
+        "weights": POLICY_WEIGHTS,
+        "threshold": TRAIN_THRESHOLD,
+        "is_training": _is_training,
+        "last_train_ts": _last_train_ts,
+        "pending_count": _feedback_since_last,
     }
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8001)
+@app.post("/feedback")
+def feedback(batch: FeedbackBatch):
+    entries = []
+    for i, r in enumerate(batch.responses):
+        reward = 1.0 if i == batch.selected_index else 0.0
+        entries.append({"prompt": batch.prompt, "response": r.get("text",""), "reward": reward})
+    total = _append_feedback(entries)
+    # Counter erhöhen & ggf. Training triggern
+    global _feedback_since_last
+    _feedback_since_last += 1
+    _maybe_trigger_training()
+    return {"status":"ok","stored":len(entries),"total_feedback":total}
+
+@app.post("/train")
+def train_now():
+    with _lock:
+        global _is_training
+        if _is_training:
+            return {"status":"busy"}
+        _is_training = True
+        threading.Thread(target=_train_async, daemon=True).start()
+    return {"status":"started"}

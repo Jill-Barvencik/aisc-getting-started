@@ -1,126 +1,76 @@
-""" simple PPO training with approximated token-logprobs """
-
-import json
-import asyncio
-import httpx
-from pathlib import Path
+import os, time
 import torch
-from torch import nn
-from torch.optim import Adam
-import torch.nn.functional as F
+import torch.nn as nn
+import torch.optim as optim
+from fastapi import FastAPI, Request
 
-""" configuration """
-OLLAMA_URL = "http://ollama:11434"
-MODEL_NAME = "llama3.2:1b"
-FEEDBACK_FILE = Path("feedback.json")
-LEARNING_RATE = 1e-5
-MAX_TOKENS_CAP = 512  # max token length
-DEFAULT_VOCAB_SIZE = 32000  # initiale vocab_size
-HIDDEN_DIM = 128
+app = FastAPI()
 
-""" load feedback """
-def load_feedback(filename=FEEDBACK_FILE):
-    if not Path(filename).exists():
-        print(f"Feedback-Datei {filename} existiert nicht!")
-        return []
-    with open(filename) as f:
-        feedbacks = json.load(f)
-    print(f"Gefundene Feedback-Einträge: {len(feedbacks)}")
-    return feedbacks
+FEEDBACK_FILE = os.getenv("FEEDBACK_FILE", "/shared/feedback.json")
+POLICY_WEIGHTS = os.getenv("POLICY_WEIGHTS", "/shared/policy_value.pt")
+TRAIN_THRESHOLD = int(os.getenv("TRAIN_THRESHOLD", "10"))
+MIN_TRAIN_INTERVAL_SEC = int(os.getenv("MIN_TRAIN_INTERVAL_SEC", "60"))
 
-feedbacks = load_feedback()
+feedback_buffer = []
+last_train_time = 0.0
 
-""" policy network """
-class PPOPolicy(nn.Module):
-    def __init__(self, vocab_size=DEFAULT_VOCAB_SIZE, hidden_dim=HIDDEN_DIM):
+class PolicyNet(nn.Module):
+    def __init__(self):
         super().__init__()
-        self.vocab_size = vocab_size
-        self.embedding = nn.Embedding(vocab_size, hidden_dim)
-        self.lstm = nn.LSTM(hidden_dim, hidden_dim, batch_first=True)
-        self.policy_head = nn.Linear(hidden_dim, vocab_size)  # logits per token
-        self.value_head = nn.Linear(hidden_dim, 1)
-
+        self.fc = nn.Linear(1, 1)
     def forward(self, x):
-        # dynamic vocab size
-        max_id = x.max().item()
-        if max_id >= self.vocab_size:
-            print(f"Aktualisiere vocab_size von {self.vocab_size} auf {max_id + 1}")
-            new_emb = nn.Embedding(max_id + 1, HIDDEN_DIM)
-            new_emb.weight.data[:self.vocab_size] = self.embedding.weight.data
-            self.embedding = new_emb
-            self.policy_head = nn.Linear(HIDDEN_DIM, max_id + 1)
-            self.vocab_size = max_id + 1
+        return self.fc(x)
 
-        emb = self.embedding(x)
-        lstm_out, _ = self.lstm(emb)
-        last_hidden = lstm_out[:, -1, :]
-        logits = self.policy_head(last_hidden)
-        value = self.value_head(last_hidden)
-        return logits, value.squeeze(-1)
+policy_net = PolicyNet()
 
-policy_net = PPOPolicy()
-optimizer = Adam(policy_net.parameters(), lr=LEARNING_RATE)
+def save_model():
+    torch.save(policy_net.state_dict(), POLICY_WEIGHTS)
+    print(f"[train] Weights gespeichert → {POLICY_WEIGHTS}")
 
-async def generate_response(prompt: str):
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        payload = {
-            "model": MODEL_NAME,
-            "prompt": prompt,
-            "max_tokens": MAX_TOKENS_CAP,
-            "stream": False
-        }
-        response = await client.post(f"{OLLAMA_URL}/api/generate", json=payload)
-        response.raise_for_status()
-        data = response.json()
+def train_model():
+    global feedback_buffer, last_train_time
+    if not feedback_buffer:
+        return
 
-        text = data.get("response", "")
-        context = data.get("context", [])
+    xs = torch.tensor([[float(sample["x"])] for sample in feedback_buffer], dtype=torch.float32)
+    ys = torch.tensor([[float(sample["y"])] for sample in feedback_buffer], dtype=torch.float32)
 
-        print("Response:", text)
-        print("Context:", context)
+    opt = optim.Adam(policy_net.parameters(), lr=0.003, weight_decay=1e-4)  # sanfter
+    loss_fn = nn.BCEWithLogitsLoss()
 
-        return text, context
-
-""" ppo training loop """
-async def train_loop():
-    for fb in feedbacks:
-        prompt = fb["prompt"]
-        reward = fb["reward"]
-
-        try:
-            response_text, token_context = await generate_response(prompt)
-        except Exception as e:
-            print(f"Fehler bei Ollama-Anfrage für Prompt '{prompt}': {e}")
-            continue
-
-        if not token_context:
-            print("Keine Token-IDs verfügbar, überspringe Eintrag.")
-            print(f"Prompt: {prompt}")
-            continue
-
-        max_tokens = min(len(token_context), MAX_TOKENS_CAP)
-        token_ids = torch.tensor(token_context[:max_tokens]).unsqueeze(0)  # batch=1
-        logits, state_value = policy_net(token_ids)
-        log_probs_pred = F.log_softmax(logits, dim=-1)
-        last_token_id = token_ids[:, -1]  # shape [batch]
-        selected_log_probs = log_probs_pred.gather(dim=-1, index=last_token_id.unsqueeze(-1)).squeeze(-1)
-
-        advantage = torch.tensor([reward], dtype=torch.float) - state_value
-        policy_loss = -(selected_log_probs * advantage).mean()
-        value_loss = F.mse_loss(state_value, torch.tensor([reward], dtype=torch.float))
-        loss = policy_loss + value_loss
-
-        optimizer.zero_grad()
+    for _ in range(80):  # etwas länger, aber kleine Schritte
+        opt.zero_grad()
+        loss = loss_fn(policy_net(xs), ys)
         loss.backward()
-        optimizer.step()
+        opt.step()
 
-        print("\n---")
-        print(f"Prompt: {prompt}")
-        print(f"Generated: {response_text}")
-        print(f"Reward: {reward}")
-        print(f"Value: {state_value.item():.3f}")
-        print("---\n")
+    save_model()
+    feedback_buffer = []
+    last_train_time = time.time()
 
-if __name__ == "__main__":
-    asyncio.run(train_loop())
-    print("PPO training complete!")
+@app.post("/feedback")
+async def receive_feedback(request: Request):
+    global feedback_buffer, last_train_time
+    fb = await request.json()
+
+    # bevorzugt Antwortlänge (falls mitgesendet), sonst Promptlänge
+    if "reward" in fb and ("response" in fb or "prompt" in fb):
+        resp_text = fb.get("response", "")
+        x = float(len(resp_text)) if resp_text else float(len(fb.get("prompt", "")))
+        y = float(fb.get("reward", 0))
+        feedback_buffer.append({"x": x, "y": y})
+        print(f"[feedback] x={x:.0f}, y={y}  ({len(feedback_buffer)}/{TRAIN_THRESHOLD})")
+    else:
+        print("[feedback] Warnung: Ungültiges Feedback-Format")
+
+    if len(feedback_buffer) >= TRAIN_THRESHOLD and (time.time() - last_train_time) >= MIN_TRAIN_INTERVAL_SEC:
+        print("[train] Starte Training …")
+        train_model()
+
+    return {"status": "ok"}
+
+@app.post("/train")
+async def trigger_train():
+    print("[train] Manuell getriggert …")
+    train_model()
+    return {"status": "trained"}
