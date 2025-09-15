@@ -46,6 +46,24 @@ def _load_or_init_rm():
     rm.to(_DEVICE).train()
     return rm_tok, rm
 
+def _rm_pointwise_train(rm_tok, rm, items, steps=80, lr=2e-5, pos_weight=None):
+    if not items:
+        return
+    opt = optim.AdamW(rm.parameters(), lr=lr)
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight) if pos_weight is not None else nn.BCEWithLogitsLoss()
+    rm.train()
+    for _ in range(steps):
+        batch = random.sample(items, min(8, len(items)))
+        texts = [f"[PROMPT]\n{p}\n[RESPONSE]\n{a}" for (p,a,y) in batch]
+        ys = torch.tensor([y for (_,_,y) in batch], dtype=torch.float32, device=_DEVICE)
+        t = rm_tok(texts, return_tensors="pt", padding=True, truncation=True, max_length=RM_MAX_LEN).to(_DEVICE)
+        opt.zero_grad()
+        logits = rm(**t).logits.squeeze(-1)
+        loss = loss_fn(logits, ys)
+        loss.backward()
+        opt.step()
+    rm.eval()
+
 def _rm_pairwise_train(rm_tok, rm, pairs: List[Tuple[str,str,str]], steps:int=100, lr:float=2e-5):
     """
     Pairwise Bradley-Terry: max log σ( r(pos) - r(neg) )
@@ -151,6 +169,29 @@ def _ppo_update(rm_tok, rm, prompts_pool: List[str]):
     tok.save_pretrained(POLICY_DIR)
     print(f"[ppo] policy saved to {POLICY_DIR}")
 
+def _build_pointwise_from_feedback(bundles):
+    items = []  # (prompt, text, y)
+    for b in bundles:
+        p = b.get("prompt", "")
+        res = b.get("responses", [])
+        sel = b.get("selected_index", None)
+        if not p or not isinstance(res, list):
+            continue
+        if sel == -1:
+            # none-good: alle negativ
+            for r in res:
+                txt = r.get("text", "")
+                if txt:
+                    items.append((p, txt, 0.0))
+        elif isinstance(sel, int) and 0 <= sel < len(res):
+            for i, r in enumerate(res):
+                txt = r.get("text", "")
+                if not txt:
+                    continue
+                y = 1.0 if i == sel else 0.0
+                items.append((p, txt, y))
+    return items
+
 def _build_pairwise_from_feedback(bundles: List[Dict[str,Any]]) -> List[Tuple[str,str,str]]:
     pairs: List[Tuple[str,str,str]] = []
     for b in bundles:
@@ -172,13 +213,26 @@ def _train_all():
     if not feedback_bundle_buffer: return
 
     rm_tok, rm = _load_or_init_rm()
+
     pairs = _build_pairwise_from_feedback(feedback_bundle_buffer)
     if pairs:
         _rm_pairwise_train(rm_tok, rm, pairs, steps=80, lr=2e-5)
-        _save_rm(rm_tok, rm)
     else:
         print("[rm] keine Paare vorhanden – überspringe RM-Training")
 
+    items = _build_pointwise_from_feedback(feedback_bundle_buffer)
+    if items:
+        pos_cnt = sum(1 for (_,_,y) in items if y >= 0.5)
+        neg_cnt = len(items) - pos_cnt
+        pos_weight = None
+        if pos_cnt > 0 and neg_cnt > 0:
+            pos_weight = torch.tensor(neg_cnt/pos_cnt, dtype=torch.float32, device=_DEVICE)
+        _rm_pointwise_train(rm_tok, rm, items, steps=80, lr=2e-5, pos_weight=pos_weight)
+    else:
+        print("[rm] keine punktweise Antwort vorhanden – überspringe RM-Training")
+    
+    _save_rm(rm_tok, rm)
+    
     prompts_pool = list({b.get("prompt","") for b in feedback_bundle_buffer if b.get("prompt")})
     if prompts_pool:
         _ppo_update(rm_tok, rm, prompts_pool)
