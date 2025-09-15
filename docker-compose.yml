@@ -1,65 +1,55 @@
 services:
-  ollama:
-    image: ollama/ollama:latest
-    container_name: aisc-ollama
+  backend:
+    build:
+      context: ./02_backend
+      dockerfile: Dockerfile
+    container_name: rlhf-backend
     ports:
-      - "11435:11434"
-    volumes:
-      - ollama_data:/root/.ollama
+      - "8000:8000"               # FastAPI (uvicorn)
     environment:
-      - OLLAMA_HOST=0.0.0.0
-      - OLLAMA_CONTEXT_LENGTH=4096
+      - HF_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct
+      - HF_HOME=/root/.cache/huggingface
+      - NUM_PREDICT=64
+      - NUM_CANDIDATES=3
+      - POLICY_DIR=/shared/policy
+      - REWARD_DIR=/shared/reward
+      - RL_AGENT_URL=http://rl-agent:8001
+    volumes:
+      - ./shared:/shared
+    depends_on:
+      - rl-agent
     restart: unless-stopped
 
   rl-agent:
     build:
       context: ./04_rl-agent
       dockerfile: Dockerfile
-    container_name: aisc-rl-agent
+    container_name: rlhf-agent
     ports:
-      - "8001:8001"
-    volumes:
-      - ./04_rl-agent:/app
+      - "8001:8001"               # RL agent API
     environment:
-      - FEEDBACK_FILE=/app/feedback.json
-      - POLICY_WEIGHTS=/app/policy_value.pt
-      - TRAIN_THRESHOLD=10
-      - MIN_TRAIN_INTERVAL_SEC=60
-    command: python -m uvicorn train_rl:app --host 0.0.0.0 --port 8001 --reload
-    restart: unless-stopped
-
-  backend:
-    build:
-      context: ./02_backend
-      dockerfile: Dockerfile
-    container_name: aisc-backend
-    ports:
-      - "8000:8000"
-    environment:
-      - OLLAMA_URL=http://ollama:11434
-      - DEFAULT_MODEL=llama3.2:1b
-      - NUM_PREDICT=112
-      - MAX_TOKENS_CAP=112
-      - RL_AGENT_URL=http://rl-agent:8001
-      - POLICY_WEIGHTS=/shared/policy_value.pt
-    depends_on:
-      - ollama
-      - rl-agent
-    restart: unless-stopped
+      - HF_MODEL_ID=Qwen/Qwen2.5-0.5B-Instruct
+      - HF_HOME=/root/.cache/huggingface
+      - POLICY_DIR=/shared/policy
+      - REWARD_DIR=/shared/reward
+      - TRAIN_THRESHOLD=10         # Anzahl Feedback-Bundles bis Auto-Training
+      - MIN_TRAIN_INTERVAL_SEC=60  # min. Abstand zwischen Trainings
+      - PPO_BATCH_SIZE=4
+      - GEN_MAX_NEW_TOKENS=64
+      - RM_MAX_LEN=512
     volumes:
-      - ./02_backend:/app
-      - ./04_rl-agent:/shared
-    command: python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+      - ./shared:/shared
+    restart: unless-stopped
 
   frontend:
     build:
       context: ./01_frontend
       dockerfile: Dockerfile
-    container_name: aisc-frontend
+    container_name: rlhf-frontend
     ports:
       - "3000:3000"
     environment:
-      - REACT_APP_BACKEND_URL=http://localhost:8000
+      - REACT_APP_BACKEND_URL=http://backend:8000  # ✅ richtiger Service-Name
     depends_on:
       - backend
     restart: unless-stopped
@@ -67,6 +57,3 @@ services:
       - ./01_frontend:/app
       - /app/node_modules
     command: npm start
-
-volumes:
-  ollama_data:

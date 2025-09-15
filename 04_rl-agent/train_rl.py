@@ -1,76 +1,223 @@
-import os, time
+import os, time, random
+import threading
+from typing import List, Dict, Any, Tuple
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, BackgroundTasks
+
+from transformers import (
+    AutoTokenizer, AutoModelForCausalLM,
+    AutoModelForSequenceClassification
+)
+from trl import PPOTrainer, PPOConfig, AutoModelForCausalLMWithValueHead
 
 app = FastAPI()
 
-FEEDBACK_FILE = os.getenv("FEEDBACK_FILE", "/shared/feedback.json")
-POLICY_WEIGHTS = os.getenv("POLICY_WEIGHTS", "/shared/policy_value.pt")
-TRAIN_THRESHOLD = int(os.getenv("TRAIN_THRESHOLD", "10"))
+HF_MODEL_ID            = os.getenv("HF_MODEL_ID", "Qwen/Qwen2.5-0.5B-Instruct")
+HF_HOME                = os.getenv("HF_HOME", "/root/.cache/huggingface")
+
+POLICY_DIR             = os.getenv("POLICY_DIR", "/shared/policy")
+REWARD_DIR             = os.getenv("REWARD_DIR", "/shared/reward")
+
+TRAIN_THRESHOLD        = int(os.getenv("TRAIN_THRESHOLD", "10"))
 MIN_TRAIN_INTERVAL_SEC = int(os.getenv("MIN_TRAIN_INTERVAL_SEC", "60"))
+PPO_BATCH_SIZE         = int(os.getenv("PPO_BATCH_SIZE", "4"))   
+GEN_MAX_NEW_TOKENS     = int(os.getenv("GEN_MAX_NEW_TOKENS", "64"))
+RM_MAX_LEN             = int(os.getenv("RM_MAX_LEN", "512"))
 
-feedback_buffer = []
+os.environ.setdefault("HF_HOME", HF_HOME)
+_DEVICE = torch.device("cpu")
+
+feedback_bundle_buffer: List[Dict[str, Any]] = []
 last_train_time = 0.0
+_train_lock = threading.Lock()
+_is_training = False
 
-class PolicyNet(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.fc = nn.Linear(1, 1)
-    def forward(self, x):
-        return self.fc(x)
+def _load_or_init_rm():
+    if os.path.isdir(REWARD_DIR) and os.path.exists(os.path.join(REWARD_DIR, "config.json")):
+        rm_tok = AutoTokenizer.from_pretrained(REWARD_DIR, use_fast=True)
+        rm = AutoModelForSequenceClassification.from_pretrained(REWARD_DIR, num_labels=1)
+    else:
+        base_id = os.getenv("RM_BASE", "distilbert-base-uncased")
+        rm_tok = AutoTokenizer.from_pretrained(base_id, use_fast=True)
+        rm = AutoModelForSequenceClassification.from_pretrained(base_id, num_labels=1)
+    rm.to(_DEVICE).train()
+    return rm_tok, rm
 
-policy_net = PolicyNet()
-
-def save_model():
-    torch.save(policy_net.state_dict(), POLICY_WEIGHTS)
-    print(f"[train] Weights gespeichert → {POLICY_WEIGHTS}")
-
-def train_model():
-    global feedback_buffer, last_train_time
-    if not feedback_buffer:
-        return
-
-    xs = torch.tensor([[float(sample["x"])] for sample in feedback_buffer], dtype=torch.float32)
-    ys = torch.tensor([[float(sample["y"])] for sample in feedback_buffer], dtype=torch.float32)
-
-    opt = optim.Adam(policy_net.parameters(), lr=0.003, weight_decay=1e-4)  # sanfter
+def _rm_pairwise_train(rm_tok, rm, pairs: List[Tuple[str,str,str]], steps:int=100, lr:float=2e-5):
+    """
+    Pairwise Bradley-Terry: max log σ( r(pos) - r(neg) )
+    pairs: (prompt, pos_text, neg_text)
+    """
+    opt = optim.AdamW(rm.parameters(), lr=lr)
     loss_fn = nn.BCEWithLogitsLoss()
+    rm.train()
+    for _ in range(steps):
+        if not pairs: break
+        batch = random.sample(pairs, min(4, len(pairs)))
+        pos_ins = [f"[PROMPT]\n{p}\n[RESPONSE]\n{pos}" for (p,pos,neg) in batch]
+        neg_ins = [f"[PROMPT]\n{p}\n[RESPONSE]\n{neg}" for (p,pos,neg) in batch]
+        pos_t = rm_tok(pos_ins, return_tensors="pt", truncation=True, max_length=RM_MAX_LEN, padding=True).to(_DEVICE)
+        neg_t = rm_tok(neg_ins, return_tensors="pt", truncation=True, max_length=RM_MAX_LEN, padding=True).to(_DEVICE)
 
-    for _ in range(80):  # etwas länger, aber kleine Schritte
         opt.zero_grad()
-        loss = loss_fn(policy_net(xs), ys)
+        r_pos = rm(**pos_t).logits.squeeze(-1)  # (B,)
+        r_neg = rm(**neg_t).logits.squeeze(-1)  # (B,)
+        logits = r_pos - r_neg
+        targets = torch.ones_like(logits)
+        loss = loss_fn(logits, targets)
         loss.backward()
         opt.step()
+    rm.eval()
 
-    save_model()
-    feedback_buffer = []
+def _save_rm(rm_tok, rm):
+    os.makedirs(REWARD_DIR, exist_ok=True)
+    rm_tok.save_pretrained(REWARD_DIR)
+    rm.save_pretrained(REWARD_DIR)
+    print(f"[rm] saved to {REWARD_DIR}")
+
+def _load_or_init_policy_with_value_head():
+    if os.path.isdir(POLICY_DIR) and os.path.exists(os.path.join(POLICY_DIR, "config.json")):
+        base = AutoModelForCausalLM.from_pretrained(POLICY_DIR)
+        policy = AutoModelForCausalLMWithValueHead.from_pretrained(base)
+        tok = AutoTokenizer.from_pretrained(POLICY_DIR, use_fast=True)
+    else:
+        tok = AutoTokenizer.from_pretrained(HF_MODEL_ID, use_fast=True)
+        base = AutoModelForCausalLM.from_pretrained(HF_MODEL_ID)
+        policy = AutoModelForCausalLMWithValueHead.from_pretrained(base)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    policy.to(_DEVICE).train()
+    return tok, policy
+
+def _policy_generate(tok, policy, prompts: List[str], max_new_tokens:int=GEN_MAX_NEW_TOKENS, temperature:float=0.7):
+    texts = []
+    for p in prompts:
+        sys_inst = "Antworte sehr kurz und präzise."
+        chat = f"<|im_start|>system\n{sys_inst}<|im_end|>\n<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n"
+        inputs = tok(chat, return_tensors="pt").to(_DEVICE)
+        with torch.no_grad():
+            out = policy.pretrained_model.generate(
+                **inputs,
+                do_sample=True, top_p=0.9, temperature=temperature,
+                max_new_tokens=max_new_tokens, pad_token_id=tok.eos_token_id
+            )
+        text = tok.decode(out[0], skip_special_tokens=True)
+        if "<|im_start|>assistant" in text:
+            text = text.split("<|im_start|>assistant",1)[-1]
+        texts.append(text.strip())
+    return texts
+
+def _rm_score_batch(rm_tok, rm, prompts: List[str], responses: List[str]) -> List[float]:
+    scores = []
+    rm.eval()
+    for p, r in zip(prompts, responses):
+        pair = f"[PROMPT]\n{p}\n[RESPONSE]\n{r}"
+        t = rm_tok(pair, return_tensors="pt", truncation=True, max_length=RM_MAX_LEN).to(_DEVICE)
+        with torch.no_grad():
+            s = float(torch.sigmoid(rm(**t).logits).item())
+        scores.append(s)
+    return scores
+
+def _ppo_update(rm_tok, rm, prompts_pool: List[str]):
+    tok, policy = _load_or_init_policy_with_value_head()
+
+    cfg = PPOConfig(
+        batch_size=min(PPO_BATCH_SIZE, len(prompts_pool)),
+        mini_batch_size=2,
+        optimize_cuda_cache=False,
+        ppo_epochs=1, 
+        learning_rate=1e-5,
+        adap_kl_ctrl=True,
+        target_kl=0.1
+    )
+    trainer = PPOTrainer(
+        config=cfg,
+        model=policy,
+        tokenizer=tok
+    )
+
+    batch_prompts = random.sample(prompts_pool, min(cfg.batch_size, len(prompts_pool)))
+    responses = _policy_generate(tok, policy, batch_prompts, max_new_tokens=GEN_MAX_NEW_TOKENS)
+    rewards = _rm_score_batch(rm_tok, rm, batch_prompts, responses)
+
+    reward_tensors = [torch.tensor(r, dtype=torch.float32) for r in rewards]
+    trainer.step(batch_prompts, responses, reward_tensors)
+
+    os.makedirs(POLICY_DIR, exist_ok=True)
+    policy.pretrained_model.save_pretrained(POLICY_DIR)
+    tok.save_pretrained(POLICY_DIR)
+    print(f"[ppo] policy saved to {POLICY_DIR}")
+
+def _build_pairwise_from_feedback(bundles: List[Dict[str,Any]]) -> List[Tuple[str,str,str]]:
+    pairs: List[Tuple[str,str,str]] = []
+    for b in bundles:
+        p = b.get("prompt","")
+        res = b.get("responses",[])
+        sel = b.get("selected_index", None)
+        if not p or not isinstance(res, list) or sel is None: continue
+        if not (0 <= int(sel) < len(res)): continue
+        pos = res[int(sel)].get("text","")
+        for i, r in enumerate(res):
+            if i == int(sel): continue
+            neg = r.get("text","")
+            if pos and neg:
+                pairs.append((p, pos, neg))
+    return pairs
+
+def _train_all():
+    global feedback_bundle_buffer, last_train_time
+    if not feedback_bundle_buffer: return
+
+    rm_tok, rm = _load_or_init_rm()
+    pairs = _build_pairwise_from_feedback(feedback_bundle_buffer)
+    if pairs:
+        _rm_pairwise_train(rm_tok, rm, pairs, steps=80, lr=2e-5)
+        _save_rm(rm_tok, rm)
+    else:
+        print("[rm] keine Paare vorhanden – überspringe RM-Training")
+
+    prompts_pool = list({b.get("prompt","") for b in feedback_bundle_buffer if b.get("prompt")})
+    if prompts_pool:
+        _ppo_update(rm_tok, rm, prompts_pool)
+    else:
+        print("[ppo] keine Prompts vorhanden – überspringe PPO")
+
+    feedback_bundle_buffer = []
     last_train_time = time.time()
 
+def _maybe_train_async():
+    global _is_training
+    if _is_training:
+        return
+    with _train_lock:
+        if _is_training:
+            return
+        _is_training = True
+        try:
+            _train_all()
+        finally:
+            _is_training = False
+
 @app.post("/feedback")
-async def receive_feedback(request: Request):
-    global feedback_buffer, last_train_time
-    fb = await request.json()
+async def receive_feedback(req: Request, background_tasks: BackgroundTasks):
+    global feedback_bundle_buffer, last_train_time
+    bundle = await req.json()
+    if not isinstance(bundle, dict):
+        print("[feedback] invalid bundle"); return {"status":"ignored"}
+    feedback_bundle_buffer.append(bundle)
+    n = len(feedback_bundle_buffer)
+    print(f"[feedback] bundle received ({n}/{TRAIN_THRESHOLD})")
 
-    # bevorzugt Antwortlänge (falls mitgesendet), sonst Promptlänge
-    if "reward" in fb and ("response" in fb or "prompt" in fb):
-        resp_text = fb.get("response", "")
-        x = float(len(resp_text)) if resp_text else float(len(fb.get("prompt", "")))
-        y = float(fb.get("reward", 0))
-        feedback_buffer.append({"x": x, "y": y})
-        print(f"[feedback] x={x:.0f}, y={y}  ({len(feedback_buffer)}/{TRAIN_THRESHOLD})")
-    else:
-        print("[feedback] Warnung: Ungültiges Feedback-Format")
-
-    if len(feedback_buffer) >= TRAIN_THRESHOLD and (time.time() - last_train_time) >= MIN_TRAIN_INTERVAL_SEC:
-        print("[train] Starte Training …")
-        train_model()
-
-    return {"status": "ok"}
+    if n >= TRAIN_THRESHOLD and (time.time() - last_train_time) >= MIN_TRAIN_INTERVAL_SEC:
+        print("[train] auto trigger (background) …")
+        background_tasks.add_task(_maybe_train_async)
+    return {"status":"ok", "buffer_size": n}
 
 @app.post("/train")
 async def trigger_train():
-    print("[train] Manuell getriggert …")
-    train_model()
-    return {"status": "trained"}
+    print("[train] manual trigger (background) …")
+    _maybe_train_async()
+    return {"status":"trained"}
