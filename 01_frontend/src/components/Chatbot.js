@@ -94,7 +94,8 @@ const Chatbot = () => {
         try {
           await healthOnce(6000);
           failCountRef.current = 0;
-          if (mounted && connState !== 'connected') setConnState('connected');
+          if (!mounted) return;
+          setConnState(prev => (prev === 'connected' ? prev : 'connected'));
         } catch (e) {
           if (!mounted) return;
           if (e?.name === 'CanceledError' || e?.code === 'ERR_CANCELED') return;
@@ -212,13 +213,6 @@ const Chatbot = () => {
         ...prev,
         { role: 'assistant', content: 'Feedback konnte nicht gespeichert werden.' }
       ]);
-    }
-  };
-
-  const handleKeyPress = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      sendMessage();
     }
   };
 

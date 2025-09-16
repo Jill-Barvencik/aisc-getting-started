@@ -1,5 +1,6 @@
 import os, time, random
 import threading
+import numpy as np
 from typing import List, Dict, Any, Tuple
 
 import torch
@@ -98,9 +99,8 @@ def _save_rm(rm_tok, rm):
 
 def _load_or_init_policy_with_value_head():
     if os.path.isdir(POLICY_DIR) and os.path.exists(os.path.join(POLICY_DIR, "config.json")):
-        base = AutoModelForCausalLM.from_pretrained(POLICY_DIR)
-        policy = AutoModelForCausalLMWithValueHead.from_pretrained(base)
         tok = AutoTokenizer.from_pretrained(POLICY_DIR, use_fast=True)
+        policy = AutoModelForCausalLMWithValueHead.from_pretrained(POLICY_DIR)
     else:
         tok = AutoTokenizer.from_pretrained(HF_MODEL_ID, use_fast=True)
         base = AutoModelForCausalLM.from_pretrained(HF_MODEL_ID)
@@ -110,34 +110,44 @@ def _load_or_init_policy_with_value_head():
     policy.to(_DEVICE).train()
     return tok, policy
 
-def _policy_generate(tok, policy, prompts: List[str], max_new_tokens:int=GEN_MAX_NEW_TOKENS, temperature:float=0.7):
+def _policy_generate(tok, policy, prompts: List[str],
+                     max_new_tokens: int = GEN_MAX_NEW_TOKENS,
+                     temperature: float = 0.7):
+    sys_inst = "Antworte sehr kurz und präzise."
+    chats = [
+        f"<|im_start|>system\n{sys_inst}<|im_end|>\n"
+        f"<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n"
+        for p in prompts
+    ]
+    inputs = tok(chats, return_tensors="pt", padding=True).to(_DEVICE)
+    with torch.no_grad():
+        out = policy.pretrained_model.generate(
+            **inputs, do_sample=True, top_p=0.9, temperature=temperature,
+            max_new_tokens=max_new_tokens, pad_token_id=tok.eos_token_id
+        )
+    decoded = tok.batch_decode(out, skip_special_tokens=False)
+
     texts = []
-    for p in prompts:
-        sys_inst = "Antworte sehr kurz und präzise."
-        chat = f"<|im_start|>system\n{sys_inst}<|im_end|>\n<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n"
-        inputs = tok(chat, return_tensors="pt").to(_DEVICE)
-        with torch.no_grad():
-            out = policy.pretrained_model.generate(
-                **inputs,
-                do_sample=True, top_p=0.9, temperature=temperature,
-                max_new_tokens=max_new_tokens, pad_token_id=tok.eos_token_id
-            )
-        text = tok.decode(out[0], skip_special_tokens=True)
-        if "<|im_start|>assistant" in text:
-            text = text.split("<|im_start|>assistant",1)[-1]
-        texts.append(text.strip())
+    for t in decoded:
+        if "<|im_start|>assistant" in t:
+            t = t.split("<|im_start|>assistant", 1)[-1]
+        if "<|im_end|>" in t:
+            t = t.split("<|im_end|>", 1)[0]
+        t = t.strip()
+        if not t:
+            t = tok.decode(out[0], skip_special_tokens=True).strip()
+        texts.append(t)
     return texts
 
 def _rm_score_batch(rm_tok, rm, prompts: List[str], responses: List[str]) -> List[float]:
-    scores = []
     rm.eval()
-    for p, r in zip(prompts, responses):
-        pair = f"[PROMPT]\n{p}\n[RESPONSE]\n{r}"
-        t = rm_tok(pair, return_tensors="pt", truncation=True, max_length=RM_MAX_LEN).to(_DEVICE)
-        with torch.no_grad():
-            s = float(torch.sigmoid(rm(**t).logits).item())
-        scores.append(s)
-    return scores
+    pairs = [f"[PROMPT]\n{p}\n[RESPONSE]\n{r}" for p, r in zip(prompts, responses)]
+    t = rm_tok(pairs, return_tensors="pt", truncation=True, max_length=RM_MAX_LEN, padding=True).to(_DEVICE)
+    with torch.no_grad():
+        logits = rm(**t).logits.squeeze(-1)
+        scores = torch.sigmoid(logits).tolist()
+    return [float(max(0.0, min(1.0, s))) for s in scores]
+
 
 def _ppo_update(rm_tok, rm, prompts_pool: List[str]):
     tok, policy = _load_or_init_policy_with_value_head()
@@ -161,11 +171,13 @@ def _ppo_update(rm_tok, rm, prompts_pool: List[str]):
     responses = _policy_generate(tok, policy, batch_prompts, max_new_tokens=GEN_MAX_NEW_TOKENS)
     rewards = _rm_score_batch(rm_tok, rm, batch_prompts, responses)
 
-    reward_tensors = [torch.tensor(r, dtype=torch.float32) for r in rewards]
+    r = np.asarray(rewards, dtype=np.float32)
+    r = (r - r.mean()) / (r.std() + 1e-8)
+    reward_tensors = [torch.tensor(x, dtype=torch.float32) for x in r.tolist()]
     trainer.step(batch_prompts, responses, reward_tensors)
 
     os.makedirs(POLICY_DIR, exist_ok=True)
-    policy.pretrained_model.save_pretrained(POLICY_DIR)
+    policy.save_pretrained(POLICY_DIR)
     tok.save_pretrained(POLICY_DIR)
     print(f"[ppo] policy saved to {POLICY_DIR}")
 

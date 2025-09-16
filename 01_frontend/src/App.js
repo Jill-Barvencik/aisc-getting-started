@@ -20,7 +20,7 @@ function App() {
             />
           </div>
           <h1>AISC Getting Started - AI Chatbot Demo</h1>
-          <p>Chat with a local AI model powered by Ollama</p>
+          <p>Chat with a local AI model</p>
         </div>
       </header>
       <main className="App-main">
